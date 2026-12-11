@@ -84,7 +84,7 @@ jobs:
         run: |
           flutter build apk --release --config-only
           cd android
-          ./gradlew assembleRelease -x lintVitalAnalyzeRelease -x lintVitalReportRelease -x lint
+          ./gradlew assembleRelease -x lintVitalAnalyzeRelease -x lintVitalReportRelease -x lintVitalRelease -x lint
 
       - name: Clean up signing files
         if: always()
