@@ -159,7 +159,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   int _tabIndex = 0;
   String _myId = '', _myName = 'user', _myPrivKey = '', _myPubKey = '';
   String _host = 'test.mosquitto.org';
-  int _port = 1883;
+  int _port = 8883;
   String? _myAvatarPath;
   String? _chatBgPath;
   double _fontSize = 15.0;
@@ -242,7 +242,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       await _sendPayload(c, {'type': 'rekey', 'pub': newPub});
     }
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('myPrivKey', newPriv);
+    await secureStorage.write(key: 'myPrivKey', value: newPriv);
     await prefs.setString('myPubKey', newPub);
     _secretCache.clear();
     setState(() {
@@ -262,11 +262,22 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   Future<void> _initUser() async {
     final prefs = await SharedPreferences.getInstance();
     String? id = prefs.getString('myId');
-    if (id == null) {
+    String? privKey = await secureStorage.read(key: 'myPrivKey');
+
+    if (privKey == null && prefs.containsKey('myPrivKey')) {
+      privKey = prefs.getString('myPrivKey');
+      if (privKey != null) {
+        await secureStorage.write(key: 'myPrivKey', value: privKey);
+        await prefs.remove('myPrivKey');
+      }
+    }
+
+    if (id == null || privKey == null) {
       final identity = await CryptoService.generateIdentity();
       id = identity['id']!;
+      privKey = identity['privateKey']!;
       await prefs.setString('myId', id);
-      await prefs.setString('myPrivKey', identity['privateKey']!);
+      await secureStorage.write(key: 'myPrivKey', value: privKey);
       await prefs.setString('myPubKey', identity['publicKey']!);
       await prefs.setString('myName', 'user');
     }
@@ -275,7 +286,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     setState(() {
       _myId = id!;
       _myName = (savedName != null && savedName.trim().isNotEmpty) ? savedName.trim() : 'user';
-      _myPrivKey = prefs.getString('myPrivKey') ?? '';
+      _myPrivKey = privKey!;
       _myPubKey = prefs.getString('myPubKey') ?? '';
       _myAvatarPath = prefs.getString('myAvatarPath');
       _chatBgPath = prefs.getString('chatBgPath');
@@ -301,6 +312,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       await prefs.setString('msgs_$contactId', jsonEncode((_messages[contactId] ?? []).map((e) => e.toJson()).toList()));
     }
   }
+
   Future<void> _flushOutbox() async {
     if (!_isConnected) {
       unawaited(_connectNetwork());
@@ -323,9 +335,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
     final client = MqttServerClient(_host, 'cc_${_myId}_${DateTime.now().millisecondsSinceEpoch}');
     client.port = _port;
-        if (_port == 8883) {
+    if (_port == 8883) {
       client.secure = true;
-      client.onBadCertificate = (dynamic cert) => true;
     }
 
     client.keepAlivePeriod = 15;
@@ -349,6 +360,12 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
           final contact = _contacts.firstWhere((x) => x.id == packet['from']);
           final secret = await _getSecret(contact);
           final inner = jsonDecode(await CryptoService.decryptMessage(packet['data'], secret));
+
+          if (inner['ts'] != null) {
+            final diff = (DateTime.now().millisecondsSinceEpoch - (inner['ts'] as int)).abs();
+            if (diff > 300000) return;
+          }
+
           contact.lastSeen = DateTime.now().millisecondsSinceEpoch;
           if (inner['state'] != null) {
             contact.status = inner['state'];
@@ -363,7 +380,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
             contact.publicKey = inner['pub'];
             _secretCache.remove(contact.id);
             unawaited(_getSecret(contact));
-            unawaited(_saveData());
+            _messages.putIfAbsent(contact.id, () => []).add(ChatMessage(
+              msgId: 'sys_${DateTime.now().millisecondsSinceEpoch}',
+              senderId: contact.id,
+              text: '🔒 Собеседник обновил ключ шифрования',
+              timestamp: DateTime.now().millisecondsSinceEpoch,
+              isMe: false,
+              delivered: true,
+            ));
+            unawaited(_saveData(contact.id));
+            _msgUpdateStream.add(contact.id);
             if (mounted) setState(() {});
           } else if (inner['type'] == 'text') {
             final mId = inner['msgId'] ?? '${DateTime.now().millisecondsSinceEpoch}';
@@ -419,8 +445,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
   Future<void> _sendPayload(Contact contact, Map<String, dynamic> inner) async {
     if (_client?.connectionStatus?.state != MqttConnectionState.connected) return;
+    final payloadData = Map<String, dynamic>.from(inner)
+      ..['ts'] = DateTime.now().millisecondsSinceEpoch;
     final secret = await _getSecret(contact);
-    final enc = await CryptoService.encryptMessage(jsonEncode(inner), secret);
+    final enc = await CryptoService.encryptMessage(jsonEncode(payloadData), secret);
     final builder = MqttClientPayloadBuilder()..addString(jsonEncode({'from': _myId, 'data': enc}));
     _client!.publishMessage('chatchat/v1/inbox/${contact.id}', MqttQos.atLeastOnce, builder.payload!);
   }
@@ -474,6 +502,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     await prefs.setString('chatBgPath', file.path);
     setState(() => _chatBgPath = file.path);
   }
+
   Widget _avatar(String? path, String name, {double r = 26, Color? badgeColor}) {
     final base = (path != null && File(path).existsSync())
         ? CircleAvatar(key: ValueKey(path), radius: r, backgroundImage: FileImage(File(path)))
@@ -602,14 +631,23 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       },
     )),
   ]);
-    Future<void> _checkUpdates() async {
+
+  Future<void> _checkUpdates() async {
     ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Связь с сервером обновлений...')));
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
     try {
-      final req = await client.getUrl(Uri.parse('https://github.com'));
+      final apiUrl = Uri.https('api.github.com', '/repos/$githubRepo/releases/latest');
+      final req = await client.getUrl(apiUrl);
       req.headers.set('User-Agent', 'ChatChat-Android');
       req.headers.set('Accept', 'application/vnd.github+json');
       final res = await req.close();
+
+      if (res.statusCode == 404) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Релизов пока нет на GitHub')));
+        }
+        return;
+      }
 
       if (res.statusCode != 200) {
         if (mounted) {
@@ -636,11 +674,17 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         return;
       }
 
+      final dlUrl = Uri.parse(apkAsset['browser_download_url'].toString());
+      if (dlUrl.scheme != 'https' || (!dlUrl.host.endsWith('github.com') && !dlUrl.host.endsWith('githubusercontent.com'))) {
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Заблокирована небезопасная ссылка загрузки')));
+        return;
+      }
+
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Найдена v$latestTag! Скачивание...'), duration: const Duration(seconds: 10)));
       }
 
-      final dlReq = await client.getUrl(Uri.parse(apkAsset['browser_download_url']));
+      final dlReq = await client.getUrl(dlUrl);
       dlReq.headers.set('User-Agent', 'ChatChat-Android');
       final dlRes = await dlReq.close();
 
@@ -673,7 +717,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       client.close();
     }
   }
-
 
   Widget _contactsTab() => SingleChildScrollView(padding: const EdgeInsets.all(20), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
     const Text('Мой профиль', style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
@@ -728,6 +771,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       ),
     ])),
   ]));
+
   Widget _settingsTab() => SingleChildScrollView(padding: const EdgeInsets.all(20), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
     const Text('Сервер и порт', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
     const SizedBox(height: 12),
@@ -744,7 +788,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         child: AcrylicBox(padding: const EdgeInsets.all(14), opacity: active ? 0.22 : 0.1, child: Row(children: [
           Icon(Icons.dns, color: active ? const Color(0xFF22C55E) : Colors.white54, size: 20),
           const SizedBox(width: 12),
-          Expanded(child: Text('${s.label}\n${s.host}:${s.port}', style: const TextStyle(fontSize: 13))),
+          Expanded(child: Text('${s.label}
+${s.host}:${s.port}', style: const TextStyle(fontSize: 13))),
           if (active) const Icon(Icons.check_circle, color: Color(0xFF22C55E), size: 20),
         ])),
       ));
@@ -830,7 +875,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       ])),
     ))),
     const SizedBox(height: 24),
-        const Text('Безопасность', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+    const Text('Безопасность', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
     const SizedBox(height: 12),
     AcrylicBox(padding: const EdgeInsets.all(14), child: Row(children: [
       const Expanded(child: Text('ПИН-код на вход (4 цифры)', style: TextStyle(fontSize: 15))),
@@ -843,13 +888,12 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
             title: const Text('Новый ПИН-код'),
             content: TextField(controller: ctrl, maxLength: 4, keyboardType: TextInputType.number, decoration: const InputDecoration(hintText: '4 цифры (пусто — отключить)')),
             actions: [ElevatedButton(onPressed: () async {
-              final p = await SharedPreferences.getInstance();
               final val = ctrl.text.trim();
-              if (val.length == 4) {
-                await p.setString('appPin', val);
+              if (val.length == 4 && int.tryParse(val) != null) {
+                await secureStorage.write(key: 'appPin', value: val);
                 if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('ПИН-код установлен!')));
               } else {
-                await p.remove('appPin');
+                await secureStorage.delete(key: 'appPin');
                 if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('ПИН-код отключён')));
               }
               if (mounted) Navigator.pop(ctx);
@@ -873,6 +917,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     ])),
   ]));
 }
+
 class AvatarCropScreen extends StatefulWidget {
   final Uint8List imageBytes;
   final Color accentColor;
