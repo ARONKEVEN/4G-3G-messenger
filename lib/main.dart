@@ -7,16 +7,26 @@ import 'dart:ui';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:image/image.dart' as img;
 import 'package:image_picker/image_picker.dart';
 import 'package:mqtt_client/mqtt_client.dart';
 import 'package:mqtt_client/mqtt_server_client.dart';
+import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'crypto_service.dart';
 
-void main() {
+const String appVersion = '1.0.5';
+const String githubRepo = 'ARONKEVEN/4G-3G-messenger';
+
+final FlutterLocalNotificationsPlugin flutterLocalNotificationsPlugin = FlutterLocalNotificationsPlugin();
+
+void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
+  await flutterLocalNotificationsPlugin.initialize(const InitializationSettings(android: androidInit));
+  flutterLocalNotificationsPlugin.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()?.requestNotificationsPermission();
   runApp(const ChatChatApp());
 }
 
@@ -40,27 +50,36 @@ class ServerPreset {
 }
 
 const List<ServerPreset> serverPresets = [
-  ServerPreset('РФ Clusterfly (Без VPN)', 'srv2.clusterfly.ru', 9991),
-  ServerPreset('HiveMQ Cloud', 'https://hivemq.com', 1883),
-  ServerPreset('EMQX Global', 'broker.emqx.io', 1883),
+  ServerPreset('Mosquitto Open (3G/4G)', 'test.mosquitto.org', 1883),
+  ServerPreset('HiveMQ Cloud (3G/4G)', 'https://hivemq.com', 1883),
+  ServerPreset('EMQX Global (3G/4G)', 'broker.emqx.io', 1883),
 ];
 class Contact {
-  final String id, publicKey;
-  String name, lastMessage;
+  final String id;
+  String publicKey;
+  String name, lastMessage, status;
   String? avatarPath;
-  int lastTime;
-  Contact({required this.id, required this.name, required this.publicKey, this.avatarPath, this.lastMessage = 'Защищённый канал создан', this.lastTime = 0});
-  Map<String, dynamic> toJson() => {'id': id, 'name': name, 'publicKey': publicKey, 'avatarPath': avatarPath, 'lastMessage': lastMessage, 'lastTime': lastTime};
-  factory Contact.fromJson(Map<String, dynamic> j) => Contact(id: j['id'], name: j['name'], publicKey: j['publicKey'], avatarPath: j['avatarPath'], lastMessage: j['lastMessage'] ?? '', lastTime: j['lastTime'] ?? 0);
+  int lastTime, lastSeen;
+  Contact({required this.id, required this.name, required this.publicKey, this.avatarPath, this.lastMessage = 'Защищённый канал создан', this.lastTime = 0, this.lastSeen = 0, this.status = 'offline'});
+
+  Color get statusColor {
+    if (DateTime.now().millisecondsSinceEpoch - lastSeen > 28000) return const Color(0xFF9CA3AF);
+    if (status == 'tray') return const Color(0xFFF59E0B);
+    return const Color(0xFF22C55E);
+  }
+
+  Map<String, dynamic> toJson() => {'id': id, 'name': name, 'publicKey': publicKey, 'avatarPath': avatarPath, 'lastMessage': lastMessage, 'lastTime': lastTime, 'lastSeen': lastSeen};
+  factory Contact.fromJson(Map<String, dynamic> j) => Contact(id: j['id'], name: j['name'], publicKey: j['publicKey'], avatarPath: j['avatarPath'], lastMessage: j['lastMessage'] ?? '', lastTime: j['lastTime'] ?? 0, lastSeen: j['lastSeen'] ?? 0);
 }
 
 class ChatMessage {
-  final String senderId, text;
+  final String msgId, senderId, text;
   final int timestamp;
   final bool isMe;
-  ChatMessage({required this.senderId, required this.text, required this.timestamp, required this.isMe});
-  Map<String, dynamic> toJson() => {'senderId': senderId, 'text': text, 'timestamp': timestamp, 'isMe': isMe};
-  factory ChatMessage.fromJson(Map<String, dynamic> j) => ChatMessage(senderId: j['senderId'], text: j['text'], timestamp: j['timestamp'], isMe: j['isMe']);
+  bool delivered;
+  ChatMessage({required this.msgId, required this.senderId, required this.text, required this.timestamp, required this.isMe, this.delivered = false});
+  Map<String, dynamic> toJson() => {'msgId': msgId, 'senderId': senderId, 'text': text, 'timestamp': timestamp, 'isMe': isMe, 'delivered': delivered};
+  factory ChatMessage.fromJson(Map<String, dynamic> j) => ChatMessage(msgId: j['msgId'] ?? '${j['timestamp']}', senderId: j['senderId'], text: j['text'], timestamp: j['timestamp'], isMe: j['isMe'], delivered: j['delivered'] ?? true);
 }
 
 class AcrylicBox extends StatelessWidget {
@@ -128,30 +147,76 @@ class MainShell extends StatefulWidget {
   State<MainShell> createState() => _MainShellState();
 }
 
-class _MainShellState extends State<MainShell> {
+class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   int _tabIndex = 0;
   String _myId = '', _myName = 'user', _myPrivKey = '', _myPubKey = '';
-  String _host = 'srv2.clusterfly.ru';
-  int _port = 9991;
+  String _host = 'test.mosquitto.org';
+  int _port = 1883;
   String? _myAvatarPath;
+  String? _chatBgPath;
+  double _fontSize = 15.0;
+  String? _activeChatId;
   List<Contact> _contacts = [];
   final Map<String, List<ChatMessage>> _messages = {};
   final Map<String, SecretKey> _secretCache = {};
   final StreamController<String> _msgUpdateStream = StreamController<String>.broadcast();
   MqttServerClient? _client;
   bool _isConnected = false;
+  bool _isForeground = true;
+  Timer? _retryTimer;
+  Timer? _presenceTimer;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _initUser();
+    _retryTimer = Timer.periodic(const Duration(seconds: 5), (_) => _flushOutbox());
+    _presenceTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+      _sendHeartbeat();
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _isForeground = state == AppLifecycleState.resumed;
+    _sendHeartbeat();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _retryTimer?.cancel();
+    _presenceTimer?.cancel();
     _msgUpdateStream.close();
     _client?.disconnect();
     super.dispose();
+  }
+
+  Future<void> _showNotification(String title, String body) async {
+    const androidDetails = AndroidNotificationDetails(
+      'chatchat_msgs',
+      'Сообщения ChatChat',
+      importance: Importance.max,
+      priority: Priority.high,
+      playSound: true,
+      enableVibration: true,
+    );
+    await flutterLocalNotificationsPlugin.show(
+      DateTime.now().millisecondsSinceEpoch ~/ 1000,
+      title,
+      body,
+      const NotificationDetails(android: androidDetails),
+    );
+  }
+
+  void _sendHeartbeat() {
+    if (!_isConnected) return;
+    final st = _isForeground ? 'online' : 'tray';
+    for (var c in _contacts) {
+      unawaited(_sendPayload(c, {'type': 'ping', 'state': st}));
+    }
   }
 
   Future<SecretKey> _getSecret(Contact contact) async {
@@ -159,6 +224,31 @@ class _MainShellState extends State<MainShell> {
     final secret = await CryptoService.deriveSharedSecret(_myPrivKey, contact.publicKey);
     _secretCache[contact.id] = secret;
     return secret;
+  }
+
+  Future<void> _rotateMyKey() async {
+    final newKeys = await CryptoService.generateIdentity();
+    final newPriv = newKeys['privateKey']!;
+    final newPub = newKeys['publicKey']!;
+    for (var c in _contacts) {
+      await _sendPayload(c, {'type': 'rekey', 'pub': newPub});
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('myPrivKey', newPriv);
+    await prefs.setString('myPubKey', newPub);
+    _secretCache.clear();
+    setState(() {
+      _myPrivKey = newPriv;
+      _myPubKey = newPub;
+    });
+    for (var c in _contacts) {
+      unawaited(_getSecret(c));
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Ключ шифрования обновлён! Чаты сохранены.')),
+      );
+    }
   }
 
   Future<void> _initUser() async {
@@ -173,14 +263,17 @@ class _MainShellState extends State<MainShell> {
       await prefs.setString('myName', 'user');
     }
     final savedName = prefs.getString('myName');
+    final savedHost = prefs.getString('serverHost');
     setState(() {
       _myId = id!;
       _myName = (savedName != null && savedName.trim().isNotEmpty) ? savedName.trim() : 'user';
       _myPrivKey = prefs.getString('myPrivKey') ?? '';
       _myPubKey = prefs.getString('myPubKey') ?? '';
       _myAvatarPath = prefs.getString('myAvatarPath');
-      _host = prefs.getString('serverHost') ?? 'srv2.clusterfly.ru';
-      _port = prefs.getInt('serverPort') ?? 9991;
+      _chatBgPath = prefs.getString('chatBgPath');
+      _fontSize = prefs.getDouble('fontSize') ?? 15.0;
+      _host = (savedHost == null || savedHost == 'srv2.clusterfly.ru') ? 'test.mosquitto.org' : savedHost;
+      _port = (savedHost == null || savedHost == 'srv2.clusterfly.ru') ? 1883 : (prefs.getInt('serverPort') ?? 1883);
     });
     final cStr = prefs.getString('contacts');
     if (cStr != null) _contacts = (jsonDecode(cStr) as List).map((e) => Contact.fromJson(e)).toList();
@@ -200,6 +293,21 @@ class _MainShellState extends State<MainShell> {
       await prefs.setString('msgs_$contactId', jsonEncode((_messages[contactId] ?? []).map((e) => e.toJson()).toList()));
     }
   }
+  Future<void> _flushOutbox() async {
+    if (!_isConnected) {
+      unawaited(_connectNetwork());
+      return;
+    }
+    for (var c in _contacts) {
+      final list = _messages[c.id] ?? [];
+      for (var m in list) {
+        if (m.isMe && !m.delivered) {
+          unawaited(_sendPayload(c, {'type': 'text', 'msgId': m.msgId, 'text': m.text, 'nick': _myName}));
+        }
+      }
+    }
+  }
+
   Future<void> _connectNetwork() async {
     if (_myId.isEmpty) return;
     _client?.disconnect();
@@ -208,11 +316,13 @@ class _MainShellState extends State<MainShell> {
     final client = MqttServerClient(_host, 'cc_${_myId}_${DateTime.now().millisecondsSinceEpoch}');
     client.port = _port;
     client.keepAlivePeriod = 15;
-    client.connectTimeoutPeriod = 4000;
+    client.connectTimeoutPeriod = 5000;
     client.autoReconnect = true;
     client.onConnected = () {
       if (mounted) setState(() => _isConnected = true);
       client.subscribe('chatchat/v1/inbox/$_myId', MqttQos.atLeastOnce);
+      _sendHeartbeat();
+      unawaited(_flushOutbox());
     };
     client.onDisconnected = () { if (mounted) setState(() => _isConnected = false); };
 
@@ -226,15 +336,51 @@ class _MainShellState extends State<MainShell> {
           final contact = _contacts.firstWhere((x) => x.id == packet['from']);
           final secret = await _getSecret(contact);
           final inner = jsonDecode(await CryptoService.decryptMessage(packet['data'], secret));
-          if (inner['type'] == 'text') {
-            final msg = ChatMessage(senderId: contact.id, text: inner['text'], timestamp: DateTime.now().millisecondsSinceEpoch, isMe: false);
-            setState(() {
-              _messages.putIfAbsent(contact.id, () => []).add(msg);
-              contact.lastMessage = inner['text'];
-              contact.lastTime = msg.timestamp;
-            });
+          contact.lastSeen = DateTime.now().millisecondsSinceEpoch;
+          if (inner['state'] != null) {
+            contact.status = inner['state'];
+          } else {
+            contact.status = 'online';
+          }
+
+          if (inner['type'] == 'ping') {
+            if (mounted) setState(() {});
             _msgUpdateStream.add(contact.id);
-            unawaited(_saveData(contact.id));
+          } else if (inner['type'] == 'rekey' && inner['pub'] != null) {
+            contact.publicKey = inner['pub'];
+            _secretCache.remove(contact.id);
+            unawaited(_getSecret(contact));
+            unawaited(_saveData());
+            if (mounted) setState(() {});
+          } else if (inner['type'] == 'text') {
+            final mId = inner['msgId'] ?? '${DateTime.now().millisecondsSinceEpoch}';
+            unawaited(_sendPayload(contact, {'type': 'ack', 'msgId': mId}));
+            final list = _messages.putIfAbsent(contact.id, () => []);
+            if (!list.any((x) => x.msgId == mId)) {
+              final msg = ChatMessage(msgId: mId, senderId: contact.id, text: inner['text'], timestamp: DateTime.now().millisecondsSinceEpoch, isMe: false, delivered: true);
+              setState(() {
+                list.add(msg);
+                contact.lastMessage = inner['text'];
+                contact.lastTime = msg.timestamp;
+                if (inner['nick'] != null && inner['nick'].toString().trim().isNotEmpty) {
+                  contact.name = inner['nick'].toString().trim();
+                }
+              });
+              HapticFeedback.lightImpact();
+              if (!_isForeground || _activeChatId != contact.id) {
+                unawaited(_showNotification(contact.name, inner['text']));
+              }
+              _msgUpdateStream.add(contact.id);
+              unawaited(_saveData(contact.id));
+            }
+          } else if (inner['type'] == 'ack' && inner['msgId'] != null) {
+            final list = _messages[contact.id] ?? [];
+            final idx = list.indexWhere((x) => x.msgId == inner['msgId']);
+            if (idx != -1 && !list[idx].delivered) {
+              setState(() => list[idx].delivered = true);
+              _msgUpdateStream.add(contact.id);
+              unawaited(_saveData(contact.id));
+            }
           } else if (inner['type'] == 'nick' && inner['name'] != null) {
             final newNick = inner['name'].toString().trim();
             if (newNick.isNotEmpty) {
@@ -259,27 +405,25 @@ class _MainShellState extends State<MainShell> {
   }
 
   Future<void> _sendPayload(Contact contact, Map<String, dynamic> inner) async {
+    if (_client?.connectionStatus?.state != MqttConnectionState.connected) return;
     final secret = await _getSecret(contact);
     final enc = await CryptoService.encryptMessage(jsonEncode(inner), secret);
     final builder = MqttClientPayloadBuilder()..addString(jsonEncode({'from': _myId, 'data': enc}));
-    if (_client?.connectionStatus?.state == MqttConnectionState.connected) {
-      _client!.publishMessage('chatchat/v1/inbox/${contact.id}', MqttQos.atLeastOnce, builder.payload!);
-    } else {
-      await _connectNetwork();
-      _client?.publishMessage('chatchat/v1/inbox/${contact.id}', MqttQos.atLeastOnce, builder.payload!);
-    }
+    _client!.publishMessage('chatchat/v1/inbox/${contact.id}', MqttQos.atLeastOnce, builder.payload!);
   }
 
   Future<void> _sendMessage(Contact contact, String text) async {
     if (text.trim().isEmpty) return;
-    final msg = ChatMessage(senderId: _myId, text: text.trim(), timestamp: DateTime.now().millisecondsSinceEpoch, isMe: true);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final mId = '${_myId}_$now';
+    final msg = ChatMessage(msgId: mId, senderId: _myId, text: text.trim(), timestamp: now, isMe: true, delivered: false);
     setState(() {
       _messages.putIfAbsent(contact.id, () => []).add(msg);
       contact.lastMessage = text.trim();
-      contact.lastTime = msg.timestamp;
+      contact.lastTime = now;
     });
     unawaited(_saveData(contact.id));
-    unawaited(_sendPayload(contact, {'type': 'text', 'text': text.trim()}));
+    unawaited(_sendPayload(contact, {'type': 'text', 'msgId': mId, 'text': text.trim(), 'nick': _myName}));
   }
 
   Future<void> _pickAvatar() async {
@@ -303,11 +447,45 @@ class _MainShellState extends State<MainShell> {
       unawaited(_sendPayload(c, {'type': 'avatar', 'b64': base64Encode(croppedBytes)}));
     }
   }
-  Widget _avatar(String? path, String name, {double r = 26}) {
-    if (path != null && File(path).existsSync()) {
-      return CircleAvatar(key: ValueKey(path), radius: r, backgroundImage: FileImage(File(path)));
+
+  Future<void> _pickChatWallpaper() async {
+    final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
+    if (picked == null) return;
+    final dir = await getApplicationDocumentsDirectory();
+    if (_chatBgPath != null && File(_chatBgPath!).existsSync()) {
+      try { File(_chatBgPath!).deleteSync(); } catch (_) {}
     }
-    return CircleAvatar(radius: r, backgroundColor: widget.preset.accent.withOpacity(0.3), child: Text(name.isNotEmpty ? name[0].toUpperCase() : '?', style: TextStyle(fontSize: r * 0.8, fontWeight: FontWeight.bold, color: Colors.white)));
+    final file = File('${dir.path}/bg_${DateTime.now().millisecondsSinceEpoch}.jpg');
+    await file.writeAsBytes(await picked.readAsBytes());
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('chatBgPath', file.path);
+    setState(() => _chatBgPath = file.path);
+  }
+  Widget _avatar(String? path, String name, {double r = 26, Color? badgeColor}) {
+    final base = (path != null && File(path).existsSync())
+        ? CircleAvatar(key: ValueKey(path), radius: r, backgroundImage: FileImage(File(path)))
+        : CircleAvatar(radius: r, backgroundColor: widget.preset.accent.withOpacity(0.3), child: Text(name.isNotEmpty ? name[0].toUpperCase() : '?', style: TextStyle(fontSize: r * 0.8, fontWeight: FontWeight.bold, color: Colors.white)));
+    if (badgeColor == null) return base;
+    final dotSize = r * 0.56;
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        base,
+        Positioned(
+          right: -1,
+          bottom: -1,
+          child: Container(
+            width: dotSize,
+            height: dotSize,
+            decoration: BoxDecoration(
+              color: badgeColor,
+              shape: BoxShape.circle,
+              border: Border.all(color: widget.preset.bgBottom, width: 2.2),
+            ),
+          ),
+        ),
+      ],
+    );
   }
 
   void _addDialog() {
@@ -329,6 +507,7 @@ class _MainShellState extends State<MainShell> {
               unawaited(_getSecret(nc));
               await _saveData();
               unawaited(_sendPayload(nc, {'type': 'nick', 'name': _myName}));
+              unawaited(_sendPayload(nc, {'type': 'ping', 'state': 'online'}));
               if (_myAvatarPath != null && File(_myAvatarPath!).existsSync()) {
                 unawaited(_sendPayload(nc, {'type': 'avatar', 'b64': base64Encode(await File(_myAvatarPath!).readAsBytes())}));
               }
@@ -376,12 +555,27 @@ class _MainShellState extends State<MainShell> {
       itemBuilder: (ctx, i) {
         final c = _contacts[i];
         return InkWell(
-          onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => ChatScreen(contact: c, messages: _messages[c.id] ?? [], preset: widget.preset, updateStream: _msgUpdateStream.stream, onSend: (t) => _sendMessage(c, t), onRename: (n) async { setState(() => c.name = n); await _saveData(); }))).then((_) => setState(() {})),
+          onTap: () {
+            _activeChatId = c.id;
+            Navigator.push(context, MaterialPageRoute(builder: (_) => ChatScreen(
+              contact: c,
+              messages: _messages[c.id] ?? [],
+              preset: widget.preset,
+              fontSize: _fontSize,
+              chatBgPath: _chatBgPath,
+              updateStream: _msgUpdateStream.stream,
+              onSend: (t) => _sendMessage(c, t),
+              onRename: (n) async { setState(() => c.name = n); await _saveData(); },
+            ))).then((_) {
+              _activeChatId = null;
+              setState(() {});
+            });
+          },
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
             decoration: BoxDecoration(border: Border(bottom: BorderSide(color: Colors.white.withOpacity(0.06)))),
             child: Row(children: [
-              _avatar(c.avatarPath, c.name),
+              _avatar(c.avatarPath, c.name, badgeColor: c.statusColor),
               const SizedBox(width: 14),
               Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Text(c.name, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
@@ -395,7 +589,42 @@ class _MainShellState extends State<MainShell> {
       },
     )),
   ]);
-  Widget _contactsTab() => Padding(padding: const EdgeInsets.all(20), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+  Future<void> _checkUpdates() async {
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Проверка обновлений...')));
+    try {
+      final client = HttpClient();
+      final req = await client.getUrl(Uri.parse('https://github.com'));
+      req.headers.set('User-Agent', 'ChatChat-App');
+      final res = await req.close();
+      if (res.statusCode != 200) {
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Релизы не найдены (проверьте, что репозиторий Public)')));
+        return;
+      }
+      final body = await res.transform(utf8.decoder).join();
+      final data = jsonDecode(body);
+      final latestTag = (data['tag_name'] ?? '').toString().replaceAll('v', '');
+      if (latestTag.isEmpty || latestTag == appVersion) {
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('У вас актуальная версия v$appVersion')));
+        return;
+      }
+      final assets = (data['assets'] as List?) ?? [];
+      final apkAsset = assets.firstWhere((a) => a['name'].toString().endsWith('.apk'), orElse: () => null);
+      if (apkAsset == null) return;
+
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Скачивание v$latestTag...')));
+      final dlReq = await client.getUrl(Uri.parse(apkAsset['browser_download_url']));
+      final dlRes = await dlReq.close();
+      final dir = await getTemporaryDirectory();
+      final file = File('${dir.path}/update_$latestTag.apk');
+      final sink = file.openWrite();
+      await dlRes.pipe(sink);
+      await OpenFilex.open(file.path);
+    } catch (_) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Ошибка при проверке обновлений')));
+    }
+  }
+
+  Widget _contactsTab() => SingleChildScrollView(padding: const EdgeInsets.all(20), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
     const Text('Мой профиль', style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
     const SizedBox(height: 20),
     AcrylicBox(padding: const EdgeInsets.all(18), child: Column(children: [
@@ -404,6 +633,8 @@ class _MainShellState extends State<MainShell> {
       Text(_myName, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: Colors.white)),
       const SizedBox(height: 4),
       Text('ID: $_myId', style: TextStyle(color: Colors.white.withOpacity(0.6), fontSize: 13)),
+      const SizedBox(height: 4),
+      Text('Ключ: ${_myPubKey.length > 10 ? _myPubKey.substring(0, 10) : _myPubKey}...', style: TextStyle(color: const Color(0xFF22C55E).withOpacity(0.8), fontSize: 12)),
       const SizedBox(height: 16),
       Row(children: [
         Expanded(child: ElevatedButton.icon(
@@ -434,9 +665,18 @@ class _MainShellState extends State<MainShell> {
           child: const Icon(Icons.edit, color: Colors.white),
         ),
       ]),
+      const SizedBox(height: 10),
+      SizedBox(
+        width: double.infinity,
+        child: OutlinedButton.icon(
+          style: OutlinedButton.styleFrom(side: BorderSide(color: Colors.white.withOpacity(0.2)), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))),
+          onPressed: _rotateMyKey,
+          icon: const Icon(Icons.vpn_key, color: Colors.amber, size: 18),
+          label: const Text('Перегенерировать ключ шифрования', style: TextStyle(color: Colors.white, fontSize: 13)),
+        ),
+      ),
     ])),
   ]));
-
   Widget _settingsTab() => SingleChildScrollView(padding: const EdgeInsets.all(20), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
     const Text('Сервер и порт', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
     const SizedBox(height: 12),
@@ -488,6 +728,45 @@ class _MainShellState extends State<MainShell> {
       label: const Text('Указать вручную', style: TextStyle(color: Colors.white)),
     ),
     const SizedBox(height: 24),
+    const Text('Личная косметика', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+    const SizedBox(height: 12),
+    AcrylicBox(padding: const EdgeInsets.all(14), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text('Размер шрифта в чате: ${_fontSize.round()}', style: const TextStyle(fontSize: 14)),
+      Slider(
+        value: _fontSize,
+        min: 12,
+        max: 22,
+        divisions: 10,
+        activeColor: widget.preset.accent,
+        onChanged: (v) async {
+          setState(() => _fontSize = v);
+          final p = await SharedPreferences.getInstance();
+          await p.setDouble('fontSize', v);
+        },
+      ),
+      Text('Пример текста сообщения', style: TextStyle(fontSize: _fontSize, color: Colors.white70)),
+      const SizedBox(height: 12),
+      Row(children: [
+        Expanded(child: ElevatedButton.icon(
+          style: ElevatedButton.styleFrom(backgroundColor: widget.preset.accent, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))),
+          onPressed: _pickChatWallpaper,
+          icon: const Icon(Icons.wallpaper, color: Colors.white, size: 18),
+          label: const Text('Обои чата', style: TextStyle(color: Colors.white)),
+        )),
+        if (_chatBgPath != null) ...[
+          const SizedBox(width: 8),
+          IconButton(
+            icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
+            onPressed: () async {
+              final p = await SharedPreferences.getInstance();
+              await p.remove('chatBgPath');
+              setState(() => _chatBgPath = null);
+            },
+          ),
+        ],
+      ]),
+    ])),
+    const SizedBox(height: 24),
     const Text('Цвета мессенджера', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
     const SizedBox(height: 12),
     ...List.generate(themePresets.length, (i) => Padding(padding: const EdgeInsets.only(bottom: 10), child: GestureDetector(
@@ -499,6 +778,18 @@ class _MainShellState extends State<MainShell> {
         if (i == widget.themeIndex) const Icon(Icons.check_circle, color: Color(0xFF22C55E)),
       ])),
     ))),
+    const SizedBox(height: 24),
+    const Text('Обновления', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+    const SizedBox(height: 12),
+    AcrylicBox(padding: const EdgeInsets.all(14), child: Row(children: [
+      Expanded(child: Text('Версия: v$appVersion', style: const TextStyle(fontSize: 15))),
+      ElevatedButton.icon(
+        style: ElevatedButton.styleFrom(backgroundColor: widget.preset.accent, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))),
+        onPressed: _checkUpdates,
+        icon: const Icon(Icons.system_update, color: Colors.white, size: 18),
+        label: const Text('Проверить', style: TextStyle(color: Colors.white)),
+      ),
+    ])),
   ]));
 }
 class AvatarCropScreen extends StatefulWidget {
@@ -563,10 +854,12 @@ class ChatScreen extends StatefulWidget {
   final Contact contact;
   final List<ChatMessage> messages;
   final AppThemePreset preset;
+  final double fontSize;
+  final String? chatBgPath;
   final Stream<String> updateStream;
   final Future<void> Function(String) onSend;
   final Future<void> Function(String) onRename;
-  const ChatScreen({super.key, required this.contact, required this.messages, required this.preset, required this.updateStream, required this.onSend, required this.onRename});
+  const ChatScreen({super.key, required this.contact, required this.messages, required this.preset, required this.fontSize, this.chatBgPath, required this.updateStream, required this.onSend, required this.onRename});
   @override
   State<ChatScreen> createState() => _ChatScreenState();
 }
@@ -574,24 +867,37 @@ class ChatScreen extends StatefulWidget {
 class _ChatScreenState extends State<ChatScreen> {
   final _ctrl = TextEditingController();
   StreamSubscription<String>? _sub;
+  Timer? _statusTimer;
 
   @override
   void initState() {
     super.initState();
     _sub = widget.updateStream.listen((id) { if (id == widget.contact.id && mounted) setState(() {}); });
+    _statusTimer = Timer.periodic(const Duration(seconds: 10), (_) { if (mounted) setState(() {}); });
   }
 
   @override
   void dispose() {
     _sub?.cancel();
+    _statusTimer?.cancel();
     super.dispose();
+  }
+
+  Widget _chatAvatar(double r) {
+    final base = (widget.contact.avatarPath != null && File(widget.contact.avatarPath!).existsSync())
+        ? CircleAvatar(key: ValueKey(widget.contact.avatarPath), radius: r, backgroundImage: FileImage(File(widget.contact.avatarPath!)))
+        : CircleAvatar(radius: r, backgroundColor: widget.preset.accent.withOpacity(0.4), child: Text(widget.contact.name[0].toUpperCase(), style: TextStyle(fontSize: r * 0.75, fontWeight: FontWeight.bold)));
+    final dot = r * 0.56;
+    return Stack(clipBehavior: Clip.none, children: [
+      base,
+      Positioned(right: -1, bottom: -1, child: Container(width: dot, height: dot, decoration: BoxDecoration(color: widget.contact.statusColor, shape: BoxShape.circle, border: Border.all(color: widget.preset.bgBottom, width: 2)))),
+    ]);
   }
 
   void _roundProfile() => showDialog(context: context, builder: (_) => Dialog(
     backgroundColor: Colors.transparent,
     child: AcrylicBox(isCircle: true, opacity: 0.22, padding: const EdgeInsets.all(24), child: SizedBox(width: 250, height: 250, child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-      if (widget.contact.avatarPath != null && File(widget.contact.avatarPath!).existsSync()) CircleAvatar(key: ValueKey(widget.contact.avatarPath), radius: 44, backgroundImage: FileImage(File(widget.contact.avatarPath!)))
-      else CircleAvatar(radius: 44, backgroundColor: widget.preset.accent.withOpacity(0.4), child: Text(widget.contact.name[0].toUpperCase(), style: const TextStyle(fontSize: 32, fontWeight: FontWeight.bold))),
+      _chatAvatar(44),
       const SizedBox(height: 10),
       Text(widget.contact.name, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
       Text(widget.contact.id, style: TextStyle(fontSize: 12, color: Colors.white.withOpacity(0.7))),
@@ -602,16 +908,18 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final hasBg = widget.chatBgPath != null && File(widget.chatBgPath!).existsSync();
     return Container(
-      decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [widget.preset.bgTop, widget.preset.bgBottom])),
+      decoration: hasBg
+          ? BoxDecoration(image: DecorationImage(image: FileImage(File(widget.chatBgPath!)), fit: BoxFit.cover, colorFilter: ColorFilter.mode(Colors.black.withOpacity(0.35), BlendMode.darken)))
+          : BoxDecoration(gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [widget.preset.bgTop, widget.preset.bgBottom])),
       child: Scaffold(
         backgroundColor: Colors.transparent,
         appBar: AppBar(
-          backgroundColor: Colors.transparent, elevation: 0,
+          backgroundColor: Colors.black.withOpacity(0.25), elevation: 0,
           title: GestureDetector(onTap: _roundProfile, child: Row(children: [
-            if (widget.contact.avatarPath != null && File(widget.contact.avatarPath!).existsSync()) CircleAvatar(key: ValueKey(widget.contact.avatarPath), radius: 18, backgroundImage: FileImage(File(widget.contact.avatarPath!)))
-            else CircleAvatar(radius: 18, backgroundColor: widget.preset.accent.withOpacity(0.4), child: Text(widget.contact.name[0].toUpperCase())),
-            const SizedBox(width: 10),
+            _chatAvatar(18),
+            const SizedBox(width: 12),
             Text(widget.contact.name, style: const TextStyle(fontSize: 18)),
           ])),
           actions: [Padding(padding: const EdgeInsets.only(right: 12), child: GestureDetector(
@@ -632,12 +940,18 @@ class _ChatScreenState extends State<ChatScreen> {
             return Align(alignment: m.isMe ? Alignment.centerRight : Alignment.centerLeft, child: Container(
               margin: const EdgeInsets.only(bottom: 8), padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
               constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.75),
-              decoration: BoxDecoration(color: m.isMe ? widget.preset.myBubble : Colors.white.withOpacity(0.12), borderRadius: BorderRadius.circular(18)),
-              child: Text(m.text, style: const TextStyle(fontSize: 15)),
+              decoration: BoxDecoration(color: m.isMe ? widget.preset.myBubble.withOpacity(0.92) : Colors.black.withOpacity(0.45), borderRadius: BorderRadius.circular(18)),
+              child: Row(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.end, children: [
+                Flexible(child: Text(m.text, style: TextStyle(fontSize: widget.fontSize))),
+                if (m.isMe) ...[
+                  const SizedBox(width: 6),
+                  Icon(m.delivered ? Icons.done_all : Icons.schedule, size: 14, color: m.delivered ? const Color(0xFF22C55E) : Colors.white54),
+                ],
+              ]),
             ));
           })),
-          Padding(padding: const EdgeInsets.fromLTRB(12, 6, 12, 14), child: AcrylicBox(borderRadius: 28, opacity: 0.15, padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4), child: Row(children: [
-            Expanded(child: TextField(controller: _ctrl, decoration: const InputDecoration(hintText: 'Сообщение...', border: InputBorder.none))),
+          Padding(padding: const EdgeInsets.fromLTRB(12, 6, 12, 14), child: AcrylicBox(borderRadius: 28, opacity: 0.18, padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4), child: Row(children: [
+            Expanded(child: TextField(controller: _ctrl, style: TextStyle(fontSize: widget.fontSize), decoration: const InputDecoration(hintText: 'Сообщение...', border: InputBorder.none))),
             IconButton(icon: Icon(Icons.send_rounded, color: widget.preset.accent), onPressed: () async { final t = _ctrl.text; _ctrl.clear(); await widget.onSend(t); if (mounted) setState(() {}); }),
           ]))),
         ]),
