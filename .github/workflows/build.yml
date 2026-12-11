@@ -38,23 +38,28 @@ jobs:
           fi
           mkdir -p android/app
 
-          if [ -f "android/app/build.gradle.kts" ]; then
-            sed -i 's/compileOptions {/compileOptions {\n        isCoreLibraryDesugaringEnabled = true/' android/app/build.gradle.kts
-            cat << 'EOF' >> android/app/build.gradle.kts
+          python3 -c '
+          import pathlib, re
 
-          dependencies {
-              coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
-          }
-          EOF
-          elif [ -f "android/app/build.gradle" ]; then
-            sed -i 's/compileOptions {/compileOptions {\n        coreLibraryDesugaringEnabled true/' android/app/build.gradle
-            cat << 'EOF' >> android/app/build.gradle
+          kts = pathlib.Path("android/app/build.gradle.kts")
+          gr = pathlib.Path("android/app/build.gradle")
 
-          dependencies {
-              coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'
-          }
-          EOF
-          fi
+          if kts.exists():
+              txt = kts.read_text()
+              if "isCoreLibraryDesugaringEnabled" not in txt:
+                  txt = re.sub(r"(compileOptions\s*\{)", r"\1\n        isCoreLibraryDesugaringEnabled = true", txt, count=1)
+                  txt += "\ndependencies {\n    coreLibraryDesugaring(\"com.android.tools:desugar_jdk_libs:2.1.4\")\n}\n"
+                  kts.write_text(txt)
+                  print("Patched build.gradle.kts successfully")
+          elif gr.exists():
+              txt = gr.read_text()
+              if "coreLibraryDesugaringEnabled" not in txt:
+                  txt = re.sub(r"(compileOptions\s*\{)", r"\1\n        coreLibraryDesugaringEnabled true", txt, count=1)
+                  txt += "\ndependencies {\n    coreLibraryDesugaring \"com.android.tools:desugar_jdk_libs:2.1.4\"\n}\n"
+                  gr.write_text(txt)
+                  print("Patched build.gradle successfully")
+          '
+
 
       - name: Configure Android Keystore
         env:
