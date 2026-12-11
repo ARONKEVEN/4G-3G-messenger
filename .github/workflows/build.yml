@@ -1,8 +1,9 @@
-name: Build ChatChat APK
+name: Build and Release ChatChat APK
 
 on:
   push:
-    branches: [ "main", "master" ]
+    tags:
+      - 'v*'
   workflow_dispatch:
 
 permissions:
@@ -11,46 +12,53 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '21'
-      - uses: subosito/flutter-action@v2
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
-      - name: Generate or Load Keystore
-        run: |
-          if [ ! -f release.jks ]; then
-            keytool -genkey -v -keystore release.jks -keyalg RSA -keysize 2048 -validity 10000 -alias chatchat -storepass chatchat123 -keypass chatchat123 -dname "CN=ChatChat, OU=Family, O=ChatChat, L=Moscow, S=Moscow, C=RU"
-            git config user.name "github-actions"
-            git config user.email "actions@github.com"
-            git add release.jks
-            git commit -m "Add permanent signing key" || true
-            git push || true
-          fi
-      - name: Init Project & Configure Signing
-        run: |
-          flutter create --platforms=android --org com.chatchat.secure --project-name chatchat /tmp/fam_app
-          cp -r /tmp/fam_app/android .
-          cp release.jks android/app/release.jks
-          python3 -c 'p="android/app/src/main/AndroidManifest.xml"; t=open(p).read(); perms="<uses-permission android:name=\"android.permission.INTERNET\"/>\n<uses-permission android:name=\"android.permission.REQUEST_INSTALL_PACKAGES\"/>\n<uses-permission android:name=\"android.permission.POST_NOTIFICATIONS\"/>\n<uses-permission android:name=\"android.permission.VIBRATE\"/>\n<uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\"/>\n<uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\"/>\n<application"; open(p,"w").write(t.replace("<application",perms,1).replace("android:label=\"chatchat\"","android:label=\"ChatChat\""))'
-          python3 -c 'import os; f="android/app/build.gradle.kts" if os.path.exists("android/app/build.gradle.kts") else "android/app/build.gradle"; t=open(f).read(); t=t.replace("signingConfig = signingConfigs.getByName(\"debug\")", "signingConfig = signingConfigs.create(\"release\") { storeFile = file(\"release.jks\"); storePassword = \"chatchat123\"; keyAlias = \"chatchat\"; keyPassword = \"chatchat123\" }").replace("compileOptions {", "compileOptions {\n        isCoreLibraryDesugaringEnabled = true") + "\ndependencies { coreLibraryDesugaring(\"com.android.tools:desugar_jdk_libs:2.0.4\") }" if f.endswith(".kts") else t.replace("signingConfig signingConfigs.debug", "signingConfigs { release { storeFile file(\"release.jks\"); storePassword \"chatchat123\"; keyAlias \"chatchat\"; keyPassword \"chatchat123\" } }\n            signingConfig signingConfigs.release").replace("compileOptions {", "compileOptions {\n        coreLibraryDesugaringEnabled true") + "\ndependencies { coreLibraryDesugaring \"com.android.tools:desugar_jdk_libs:2.0.4\" }"; open(f,"w").write(t)'
-      - name: Build APK
-        run: |
-          flutter pub get
-          flutter build apk --release --no-shrink
-      - name: Publish Release
-        run: |
-          VER=$(grep '^version:' pubspec.yaml | awk '{print $2}' | cut -d'+' -f1)
-          gh release delete "v$VER" -y || true
-          gh release create "v$VER" build/app/outputs/flutter-apk/app-release.apk --title "ChatChat v$VER" --notes "Обновление мессенджера ChatChat $VER"
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: ChatChat-Release-APK
-          path: build/app/outputs/flutter-apk/app-release.apk
+          cache: true
 
+      - name: Decode Android Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > android/app/release-keystore.jks
+          cat <<EOF > android/key.properties
+          storePassword=$KEYSTORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=$KEY_ALIAS
+          storeFile=release-keystore.jks
+          EOF
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Release APK
+        run: flutter build apk --release
+
+      - name: Clean up sensitive signing files
+        if: always()
+        run: |
+          rm -f android/app/release-keystore.jks
+          rm -f android/key.properties
+
+      - name: Upload APK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/app/outputs/flutter-apk/app-release.apk
+          generate_release_notes: true
