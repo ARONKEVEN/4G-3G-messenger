@@ -1,5 +1,10 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+
+const secureStorage = FlutterSecureStorage(
+  aOptions: AndroidOptions(encryptedSharedPreferences: true),
+);
 
 class PinLockWrapper extends StatefulWidget {
   final Widget child;
@@ -24,6 +29,9 @@ class _PinLockWrapperState extends State<PinLockWrapper> with WidgetsBindingObse
   bool _unlocked = true;
   String _input = '';
   bool _loading = true;
+  int _attempts = 0;
+  int _lockSeconds = 0;
+  Timer? _lockTimer;
 
   @override
   void initState() {
@@ -35,6 +43,7 @@ class _PinLockWrapperState extends State<PinLockWrapper> with WidgetsBindingObse
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _lockTimer?.cancel();
     super.dispose();
   }
 
@@ -49,8 +58,7 @@ class _PinLockWrapperState extends State<PinLockWrapper> with WidgetsBindingObse
   }
 
   Future<void> _loadPin() async {
-    final p = await SharedPreferences.getInstance();
-    final pin = p.getString('appPin');
+    final pin = await secureStorage.read(key: 'appPin');
     setState(() {
       _savedPin = pin;
       _unlocked = (pin == null || pin.isEmpty);
@@ -58,19 +66,46 @@ class _PinLockWrapperState extends State<PinLockWrapper> with WidgetsBindingObse
     });
   }
 
+  void _startCooldown() {
+    setState(() {
+      _lockSeconds = 30;
+      _input = '';
+    });
+    _lockTimer?.cancel();
+    _lockTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+      if (!mounted) {
+        t.cancel();
+        return;
+      }
+      setState(() {
+        _lockSeconds--;
+        if (_lockSeconds <= 0) {
+          _attempts = 0;
+          t.cancel();
+        }
+      });
+    });
+  }
+
   void _onDigit(String d) {
-    if (_input.length >= 4) return;
+    if (_lockSeconds > 0 || _input.length >= 4) return;
     setState(() => _input += d);
     if (_input.length == 4) {
       if (_input == _savedPin) {
         setState(() {
           _unlocked = true;
           _input = '';
+          _attempts = 0;
         });
       } else {
-        Future.delayed(const Duration(milliseconds: 200), () {
-          if (mounted) setState(() => _input = '');
-        });
+        _attempts++;
+        if (_attempts >= 5) {
+          _startCooldown();
+        } else {
+          Future.delayed(const Duration(milliseconds: 200), () {
+            if (mounted) setState(() => _input = '');
+          });
+        }
       }
     }
   }
@@ -94,9 +129,12 @@ class _PinLockWrapperState extends State<PinLockWrapper> with WidgetsBindingObse
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Icon(Icons.lock_outline, size: 42, color: widget.accent),
+              Icon(_lockSeconds > 0 ? Icons.timer_outlined : Icons.lock_outline, size: 42, color: widget.accent),
               const SizedBox(height: 14),
-              const Text('Введите ПИН-код', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+              Text(
+                _lockSeconds > 0 ? 'Подождите $_lockSeconds сек.' : 'Введите ПИН-код',
+                style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+              ),
               const SizedBox(height: 20),
               Row(
                 mainAxisAlignment: MainAxisAlignment.center,
