@@ -788,8 +788,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         child: AcrylicBox(padding: const EdgeInsets.all(14), opacity: active ? 0.22 : 0.1, child: Row(children: [
           Icon(Icons.dns, color: active ? const Color(0xFF22C55E) : Colors.white54, size: 20),
           const SizedBox(width: 12),
-          Expanded(child: Text('${s.label}
-${s.host}:${s.port}', style: const TextStyle(fontSize: 13))),
+          Expanded(child: Text('${s.label}\n${s.host}:${s.port}', style: const TextStyle(fontSize: 13))),
           if (active) const Icon(Icons.check_circle, color: Color(0xFF22C55E), size: 20),
         ])),
       ));
@@ -798,11 +797,13 @@ ${s.host}:${s.port}', style: const TextStyle(fontSize: 13))),
       style: ElevatedButton.styleFrom(backgroundColor: widget.preset.accent, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))),
       onPressed: () {
         final hCtrl = TextEditingController(text: _host);
-        final pCtrl = TextEditingController(text: '$_port');
-        showDialog(context: context, builder: (ctx) => AlertDialog(
-          backgroundColor: widget.preset.bgTop,
-          title: const Text('Свой сервер и порт'),
-          content: Column(mainAxisSize: MainAxisSize.min, children: [
+final pCtrl = TextEditingController(text: _port.toString());
+showDialog(
+  context: context,
+  builder: (ctx) => AlertDialog(
+    title: const Text('Свой сервер'),
+    content: Column(mainAxisSize: MainAxisSize.min, children: [
+
             TextField(controller: hCtrl, decoration: const InputDecoration(labelText: 'Адрес (Host)')),
             TextField(controller: pCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Порт (Port)')),
           ]),
