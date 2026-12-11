@@ -15,9 +15,9 @@ import 'package:mqtt_client/mqtt_server_client.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'pin_lock.dart';
 import 'crypto_service.dart';
-
-const String appVersion = '1.0.5';
+const String appVersion = '2.1.0';
 const String githubRepo = 'ARONKEVEN/4G-3G-messenger';
 
 final FlutterLocalNotificationsPlugin flutterLocalNotificationsPlugin = FlutterLocalNotificationsPlugin();
@@ -36,11 +36,10 @@ class AppThemePreset {
   const AppThemePreset({required this.name, required this.bgTop, required this.bgBottom, required this.accent, required this.myBubble});
 }
 
-const List<AppThemePreset> themePresets = [
-  AppThemePreset(name: 'Глубокий океан', bgTop: Color(0xFF0A244D), bgBottom: Color(0xFF040D1E), accent: Color(0xFF2B7FFF), myBubble: Color(0xFF1B5299)),
-  AppThemePreset(name: 'Изумрудный шифр', bgTop: Color(0xFF0A362C), bgBottom: Color(0xFF041410), accent: Color(0xFF10B981), myBubble: Color(0xFF0F5E4B)),
-  AppThemePreset(name: 'Тёмный аметист', bgTop: Color(0xFF261242), bgBottom: Color(0xFF0D061A), accent: Color(0xFF8B5CF6), myBubble: Color(0xFF4C2482)),
-  AppThemePreset(name: 'Ночной графит', bgTop: Color(0xFF1E2229), bgBottom: Color(0xFF0B0D10), accent: Color(0xFF38BDF8), myBubble: Color(0xFF2C3545)),
+const List<ServerPreset> serverPresets = [
+  ServerPreset('Mosquitto TLS (Зашифрован)', 'test.mosquitto.org', 8883),
+  ServerPreset('HiveMQ TLS (Зашифрован)', 'broker.hivemq.com', 8883),
+  ServerPreset('EMQX TLS (Зашифрован)', 'broker.emqx.io', 8883),
 ];
 
 class ServerPreset {
@@ -130,14 +129,17 @@ class _ChatChatAppState extends State<ChatChatApp> {
       debugShowCheckedModeBanner: false,
       title: 'ChatChat',
       theme: ThemeData.dark().copyWith(scaffoldBackgroundColor: preset.bgBottom, colorScheme: ColorScheme.dark(primary: preset.accent)),
-      home: MainShell(preset: preset, themeIndex: _themeIndex, onThemeChanged: (i) async {
-        final p = await SharedPreferences.getInstance();
-        await p.setInt('themeIndex', i);
-        setState(() => _themeIndex = i);
-      }),
-    );
-  }
-}
+      home: PinLockWrapper(
+        accent: preset.accent,
+        bgTop: preset.bgTop,
+        bgBottom: preset.bgBottom,
+        child: MainShell(preset: preset, themeIndex: _themeIndex, onThemeChanged: (i) async {
+          final p = await SharedPreferences.getInstance();
+          await p.setInt('themeIndex', i);
+          setState(() => _themeIndex = i);
+        }),
+      ),
+
 class MainShell extends StatefulWidget {
   final AppThemePreset preset;
   final int themeIndex;
@@ -273,7 +275,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       _chatBgPath = prefs.getString('chatBgPath');
       _fontSize = prefs.getDouble('fontSize') ?? 15.0;
       _host = (savedHost == null || savedHost == 'srv2.clusterfly.ru') ? 'test.mosquitto.org' : savedHost;
-      _port = (savedHost == null || savedHost == 'srv2.clusterfly.ru') ? 1883 : (prefs.getInt('serverPort') ?? 1883);
+      _port = (savedHost == null || savedHost == 'srv2.clusterfly.ru') ? 8883 : (prefs.getInt('serverPort') ?? 8883);
     });
     final cStr = prefs.getString('contacts');
     if (cStr != null) _contacts = (jsonDecode(cStr) as List).map((e) => Contact.fromJson(e)).toList();
@@ -315,6 +317,11 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
     final client = MqttServerClient(_host, 'cc_${_myId}_${DateTime.now().millisecondsSinceEpoch}');
     client.port = _port;
+        if (_port == 8883) {
+      client.secure = true;
+      client.onBadCertificate = (dynamic cert) => true;
+    }
+
     client.keepAlivePeriod = 15;
     client.connectTimeoutPeriod = 5000;
     client.autoReconnect = true;
@@ -778,6 +785,36 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         if (i == widget.themeIndex) const Icon(Icons.check_circle, color: Color(0xFF22C55E)),
       ])),
     ))),
+    const SizedBox(height: 24),
+        const Text('Безопасность', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+    const SizedBox(height: 12),
+    AcrylicBox(padding: const EdgeInsets.all(14), child: Row(children: [
+      const Expanded(child: Text('ПИН-код на вход (4 цифры)', style: TextStyle(fontSize: 15))),
+      ElevatedButton(
+        style: ElevatedButton.styleFrom(backgroundColor: widget.preset.accent, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))),
+        onPressed: () {
+          final ctrl = TextEditingController();
+          showDialog(context: context, builder: (ctx) => AlertDialog(
+            backgroundColor: widget.preset.bgTop,
+            title: const Text('Новый ПИН-код'),
+            content: TextField(controller: ctrl, maxLength: 4, keyboardType: TextInputType.number, decoration: const InputDecoration(hintText: '4 цифры (пусто — отключить)')),
+            actions: [ElevatedButton(onPressed: () async {
+              final p = await SharedPreferences.getInstance();
+              final val = ctrl.text.trim();
+              if (val.length == 4) {
+                await p.setString('appPin', val);
+                if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('ПИН-код установлен!')));
+              } else {
+                await p.remove('appPin');
+                if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('ПИН-код отключён')));
+              }
+              if (mounted) Navigator.pop(ctx);
+            }, child: const Text('Сохранить'))],
+          ));
+        },
+        child: const Text('Настроить', style: TextStyle(color: Colors.white)),
+      ),
+    ])),
     const SizedBox(height: 24),
     const Text('Обновления', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
     const SizedBox(height: 12),
