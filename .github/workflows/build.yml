@@ -2,10 +2,8 @@ name: Build and Release ChatChat APK
 
 on:
   push:
-    branches:
-      - main
-    tags:
-      - 'v*'
+    branches: [ main ]
+    tags: [ 'v*' ]
   workflow_dispatch:
 
 permissions:
@@ -30,8 +28,8 @@ jobs:
         with:
           channel: 'stable'
           cache: true
-          
-      - name: Ensure Android project files exist
+
+      - name: Prepare Android project
         run: |
           if [ ! -d "android" ]; then
             flutter create --platforms=android .
@@ -46,7 +44,6 @@ jobs:
                   isCoreLibraryDesugaringEnabled = true
               }
           }
-
           dependencies {
               coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
           }
@@ -59,29 +56,8 @@ jobs:
                   coreLibraryDesugaringEnabled true
               }
           }
-
           dependencies {
               coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'
-          }
-          EOF
-          fi
-
-          if [ -f "android/build.gradle.kts" ]; then
-            cat << 'EOF' >> android/build.gradle.kts
-
-          subprojects {
-              tasks.matching { it.name.contains("lint", ignoreCase = true) }.configureEach {
-                  enabled = false
-              }
-          }
-          EOF
-          elif [ -f "android/build.gradle" ]; then
-            cat << 'EOF' >> android/build.gradle
-
-          subprojects {
-              tasks.matching { it.name.toLowerCase().contains("lint") }.configureEach {
-                  enabled = false
-              }
           }
           EOF
           fi
@@ -95,21 +71,10 @@ jobs:
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "$KEYSTORE_BASE64" | base64 --decode > android/app/release-keystore.jks
-            cat <<EOF > android/key.properties
-          storePassword=$KEYSTORE_PASSWORD
-          keyPassword=$KEY_PASSWORD
-          keyAlias=$KEY_ALIAS
-          storeFile=release-keystore.jks
-          EOF
+            printf "storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=release-keystore.jks\n" "$KEYSTORE_PASSWORD" "$KEY_PASSWORD" "$KEY_ALIAS" > android/key.properties
           else
-            echo "Secrets not set, generating fallback keystore..."
             keytool -genkey -v -keystore android/app/release-keystore.jks -alias chatchat -keyalg RSA -keysize 2048 -validity 10000 -storepass chatchat123 -keypass chatchat123 -dname "CN=ChatChat, OU=Dev, O=ChatChat, L=Local, S=Local, C=RU"
-            cat <<EOF > android/key.properties
-          storePassword=chatchat123
-          keyPassword=chatchat123
-          keyAlias=chatchat
-          storeFile=release-keystore.jks
-          EOF
+            printf "storePassword=chatchat123\nkeyPassword=chatchat123\nkeyAlias=chatchat\nstoreFile=release-keystore.jks\n" > android/key.properties
           fi
 
       - name: Install dependencies
@@ -119,13 +84,11 @@ jobs:
         run: |
           flutter build apk --release --config-only
           cd android
-          ./gradlew assembleRelease -x lintVitalAnalyzeRelease
-          
-      - name: Clean up sensitive signing files
+          ./gradlew assembleRelease -x lintVitalAnalyzeRelease -x lintVitalReportRelease -x lint
+
+      - name: Clean up signing files
         if: always()
-        run: |
-          rm -f android/app/release-keystore.jks
-          rm -f android/key.properties
+        run: rm -f android/app/release-keystore.jks android/key.properties
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
