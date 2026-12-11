@@ -38,28 +38,35 @@ jobs:
           fi
           mkdir -p android/app
 
-          python3 -c '
-          import pathlib, re
+          if [ -f "android/app/build.gradle.kts" ]; then
+            cat << 'EOF' >> android/app/build.gradle.kts
 
-          kts = pathlib.Path("android/app/build.gradle.kts")
-          gr = pathlib.Path("android/app/build.gradle")
+          android {
+              compileOptions {
+                  isCoreLibraryDesugaringEnabled = true
+              }
+          }
 
-          if kts.exists():
-              txt = kts.read_text()
-              if "isCoreLibraryDesugaringEnabled" not in txt:
-                  txt = re.sub(r"(compileOptions\s*\{)", r"\1\n        isCoreLibraryDesugaringEnabled = true", txt, count=1)
-                  txt += "\ndependencies {\n    coreLibraryDesugaring(\"com.android.tools:desugar_jdk_libs:2.1.4\")\n}\n"
-                  kts.write_text(txt)
-                  print("Patched build.gradle.kts successfully")
-          elif gr.exists():
-              txt = gr.read_text()
-              if "coreLibraryDesugaringEnabled" not in txt:
-                  txt = re.sub(r"(compileOptions\s*\{)", r"\1\n        coreLibraryDesugaringEnabled true", txt, count=1)
-                  txt += "\ndependencies {\n    coreLibraryDesugaring \"com.android.tools:desugar_jdk_libs:2.1.4\"\n}\n"
-                  gr.write_text(txt)
-                  print("Patched build.gradle successfully")
-          '
+          dependencies {
+              coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
+          }
+          EOF
+            echo "Appended desugaring to build.gradle.kts"
+          elif [ -f "android/app/build.gradle" ]; then
+            cat << 'EOF' >> android/app/build.gradle
 
+          android {
+              compileOptions {
+                  coreLibraryDesugaringEnabled true
+              }
+          }
+
+          dependencies {
+              coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'
+          }
+          EOF
+            echo "Appended desugaring to build.gradle"
+          fi
 
       - name: Configure Android Keystore
         env:
