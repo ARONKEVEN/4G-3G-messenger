@@ -1,37 +1,5 @@
-name: Build ChatChat APK
+import 'dart:async';
 
-on:
-  push:
-    branches: [ "main", "master" ]
-  workflow_dispatch:
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '21'
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: 'stable'
-      - name: Init Project
-        run: |
-          flutter create --platforms=android --org com.chatchat.secure --project-name chatchat /tmp/fam_app
-          cp -r /tmp/fam_app/android .
-      - name: Update Manifest
-        run: python3 -c 'p="android/app/src/main/AndroidManifest.xml"; t=open(p).read(); perms="<uses-permission android:name=\"android.permission.INTERNET\"/>\n<uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\"/>\n<uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\"/>\n<application"; open(p,"w").write(t.replace("<application",perms,1).replace("android:label=\"chatchat\"","android:label=\"ChatChat\""))'
-      - name: Build APK
-        run: |
-          flutter pub get
-          flutter build apk --release --no-shrink
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: ChatChat-Release-APK
-          path: build/app/outputs/flutter-apk/app-release.apk
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
