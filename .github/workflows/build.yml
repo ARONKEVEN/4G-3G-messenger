@@ -35,14 +35,22 @@ jobs:
           flutter create --platforms=android --org com.chatchat.secure --project-name chatchat /tmp/fam_app
           cp -r /tmp/fam_app/android .
           cp release.jks android/app/release.jks
-          python3 -c 'p="android/app/src/main/AndroidManifest.xml"; t=open(p).read(); perms="<uses-permission android:name=\"android.permission.INTERNET\"/>\n<uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\"/>\n<uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\"/>\n<application"; open(p,"w").write(t.replace("<application",perms,1).replace("android:label=\"chatchat\"","android:label=\"ChatChat\""))'
-          python3 -c 'import os; f="android/app/build.gradle.kts" if os.path.exists("android/app/build.gradle.kts") else "android/app/build.gradle"; t=open(f).read(); t=t.replace("signingConfig = signingConfigs.getByName(\"debug\")", "signingConfig = signingConfigs.create(\"release\") { storeFile = file(\"release.jks\"); storePassword = \"chatchat123\"; keyAlias = \"chatchat\"; keyPassword = \"chatchat123\" }") if f.endswith(".kts") else t.replace("signingConfig signingConfigs.debug", "signingConfigs { release { storeFile file(\"release.jks\"); storePassword \"chatchat123\"; keyAlias \"chatchat\"; keyPassword \"chatchat123\" } }\n            signingConfig signingConfigs.release"); open(f,"w").write(t)'
+          python3 -c 'p="android/app/src/main/AndroidManifest.xml"; t=open(p).read(); perms="<uses-permission android:name=\"android.permission.INTERNET\"/>\n<uses-permission android:name=\"android.permission.REQUEST_INSTALL_PACKAGES\"/>\n<uses-permission android:name=\"android.permission.POST_NOTIFICATIONS\"/>\n<uses-permission android:name=\"android.permission.VIBRATE\"/>\n<uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\"/>\n<uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\"/>\n<application"; open(p,"w").write(t.replace("<application",perms,1).replace("android:label=\"chatchat\"","android:label=\"ChatChat\""))'
+          python3 -c 'import os; f="android/app/build.gradle.kts" if os.path.exists("android/app/build.gradle.kts") else "android/app/build.gradle"; t=open(f).read(); t=t.replace("signingConfig = signingConfigs.getByName(\"debug\")", "signingConfig = signingConfigs.create(\"release\") { storeFile = file(\"release.jks\"); storePassword = \"chatchat123\"; keyAlias = \"chatchat\"; keyPassword = \"chatchat123\" }").replace("compileOptions {", "compileOptions {\n        isCoreLibraryDesugaringEnabled = true") + "\ndependencies { coreLibraryDesugaring(\"com.android.tools:desugar_jdk_libs:2.0.4\") }" if f.endswith(".kts") else t.replace("signingConfig signingConfigs.debug", "signingConfigs { release { storeFile file(\"release.jks\"); storePassword \"chatchat123\"; keyAlias \"chatchat\"; keyPassword \"chatchat123\" } }\n            signingConfig signingConfigs.release").replace("compileOptions {", "compileOptions {\n        coreLibraryDesugaringEnabled true") + "\ndependencies { coreLibraryDesugaring \"com.android.tools:desugar_jdk_libs:2.0.4\" }"; open(f,"w").write(t)'
       - name: Build APK
         run: |
           flutter pub get
           flutter build apk --release --no-shrink
+      - name: Publish Release
+        run: |
+          VER=$(grep '^version:' pubspec.yaml | awk '{print $2}' | cut -d'+' -f1)
+          gh release delete "v$VER" -y || true
+          gh release create "v$VER" build/app/outputs/flutter-apk/app-release.apk --title "ChatChat v$VER" --notes "Обновление мессенджера ChatChat $VER"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: ChatChat-Release-APK
           path: build/app/outputs/flutter-apk/app-release.apk
+
