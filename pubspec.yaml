@@ -1,7 +1,7 @@
 name: famchat
 description: Secure P2P Family Messenger
 publish_to: 'none'
-version: 2.0.0+2
+version: 2.1.0+
 
 environment:
   sdk: '>=3.2.0 <4.0.0'
