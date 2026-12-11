@@ -56,17 +56,6 @@ const List<ServerPreset> serverPresets = [
   ServerPreset('EMQX TLS (Зашифрован)', 'broker.emqx.io', 8883),
 ];
 
-class ServerPreset {
-  final String label, host;
-  final int port;
-  const ServerPreset(this.label, this.host, this.port);
-}
-
-const List<ServerPreset> serverPresets = [
-  ServerPreset('Mosquitto Open (3G/4G)', 'test.mosquitto.org', 1883),
-  ServerPreset('HiveMQ Cloud (3G/4G)', 'https://hivemq.com', 1883),
-  ServerPreset('EMQX Global (3G/4G)', 'broker.emqx.io', 1883),
-];
 class Contact {
   final String id;
   String publicKey;
