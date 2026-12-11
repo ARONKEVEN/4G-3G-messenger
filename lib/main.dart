@@ -15,8 +15,9 @@ import 'package:mqtt_client/mqtt_server_client.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'pin_lock.dart';
 import 'crypto_service.dart';
+import 'pin_lock.dart';
+
 const String appVersion = '2.1.0';
 const String githubRepo = 'ARONKEVEN/4G-3G-messenger';
 
@@ -34,6 +35,19 @@ class AppThemePreset {
   final String name;
   final Color bgTop, bgBottom, accent, myBubble;
   const AppThemePreset({required this.name, required this.bgTop, required this.bgBottom, required this.accent, required this.myBubble});
+}
+
+const List<AppThemePreset> themePresets = [
+  AppThemePreset(name: 'Глубокий океан', bgTop: Color(0xFF0A244D), bgBottom: Color(0xFF040D1E), accent: Color(0xFF2B7FFF), myBubble: Color(0xFF1B5299)),
+  AppThemePreset(name: 'Изумрудный шифр', bgTop: Color(0xFF0A362C), bgBottom: Color(0xFF041410), accent: Color(0xFF10B981), myBubble: Color(0xFF0F5E4B)),
+  AppThemePreset(name: 'Тёмный аметист', bgTop: Color(0xFF261242), bgBottom: Color(0xFF0D061A), accent: Color(0xFF8B5CF6), myBubble: Color(0xFF4C2482)),
+  AppThemePreset(name: 'Ночной графит', bgTop: Color(0xFF1E2229), bgBottom: Color(0xFF0B0D10), accent: Color(0xFF38BDF8), myBubble: Color(0xFF2C3545)),
+];
+
+class ServerPreset {
+  final String label, host;
+  final int port;
+  const ServerPreset(this.label, this.host, this.port);
 }
 
 const List<ServerPreset> serverPresets = [
