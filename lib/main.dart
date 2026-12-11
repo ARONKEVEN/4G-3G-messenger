@@ -18,7 +18,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'crypto_service.dart';
 import 'pin_lock.dart';
 
-const String appVersion = '2.1.0';
+const String appVersion = '2.1.1';
 const String githubRepo = 'ARONKEVEN/4G-3G-messenger';
 
 final FlutterLocalNotificationsPlugin flutterLocalNotificationsPlugin = FlutterLocalNotificationsPlugin();
@@ -602,40 +602,78 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       },
     )),
   ]);
-  Future<void> _checkUpdates() async {
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Проверка обновлений...')));
+    Future<void> _checkUpdates() async {
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Связь с сервером обновлений...')));
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
     try {
-      final client = HttpClient();
       final req = await client.getUrl(Uri.parse('https://github.com'));
-      req.headers.set('User-Agent', 'ChatChat-App');
+      req.headers.set('User-Agent', 'ChatChat-Android');
+      req.headers.set('Accept', 'application/vnd.github+json');
       final res = await req.close();
+
       if (res.statusCode != 200) {
-        if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Релизы не найдены (проверьте, что репозиторий Public)')));
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Ошибка сервера: код ${res.statusCode}')));
+        }
         return;
       }
+
       final body = await res.transform(utf8.decoder).join();
       final data = jsonDecode(body);
-      final latestTag = (data['tag_name'] ?? '').toString().replaceAll('v', '');
+      final latestTag = (data['tag_name'] ?? '').toString().replaceAll('v', '').trim();
+
       if (latestTag.isEmpty || latestTag == appVersion) {
-        if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('У вас актуальная версия v$appVersion')));
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('У вас последняя версия v$appVersion')));
+        }
         return;
       }
+
       final assets = (data['assets'] as List?) ?? [];
       final apkAsset = assets.firstWhere((a) => a['name'].toString().endsWith('.apk'), orElse: () => null);
-      if (apkAsset == null) return;
+      if (apkAsset == null) {
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('APK-файл ещё не прикреплён к релизу')));
+        return;
+      }
 
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Скачивание v$latestTag...')));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Найдена v$latestTag! Скачивание...'), duration: const Duration(seconds: 10)));
+      }
+
       final dlReq = await client.getUrl(Uri.parse(apkAsset['browser_download_url']));
+      dlReq.headers.set('User-Agent', 'ChatChat-Android');
       final dlRes = await dlReq.close();
+
+      if (dlRes.statusCode != 200) {
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Ошибка загрузки файла: ${dlRes.statusCode}')));
+        return;
+      }
+
       final dir = await getTemporaryDirectory();
-      final file = File('${dir.path}/update_$latestTag.apk');
+      final file = File('${dir.path}/chatchat_$latestTag.apk');
+      if (await file.exists()) await file.delete();
+
       final sink = file.openWrite();
       await dlRes.pipe(sink);
-      await OpenFilex.open(file.path);
-    } catch (_) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Ошибка при проверке обновлений')));
+      await sink.flush();
+      await sink.close();
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Запуск установщика...')));
+      }
+      final result = await OpenFilex.open(file.path, type: 'application/vnd.android.package-archive');
+      if (result.type != ResultType.done && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Не удалось открыть APK: ${result.message}')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Сбой сети: $e'), duration: const Duration(seconds: 6)));
+      }
+    } finally {
+      client.close();
     }
   }
+
 
   Widget _contactsTab() => SingleChildScrollView(padding: const EdgeInsets.all(20), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
     const Text('Мой профиль', style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
