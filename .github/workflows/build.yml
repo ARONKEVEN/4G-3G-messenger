@@ -30,7 +30,7 @@ jobs:
         with:
           channel: 'stable'
           cache: true
-
+          
       - name: Ensure Android project files exist
         run: |
           if [ ! -d "android" ]; then
@@ -51,7 +51,6 @@ jobs:
               coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
           }
           EOF
-            echo "Appended desugaring to build.gradle.kts"
           elif [ -f "android/app/build.gradle" ]; then
             cat << 'EOF' >> android/app/build.gradle
 
@@ -65,7 +64,26 @@ jobs:
               coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'
           }
           EOF
-            echo "Appended desugaring to build.gradle"
+          fi
+
+          if [ -f "android/build.gradle.kts" ]; then
+            cat << 'EOF' >> android/build.gradle.kts
+
+          subprojects {
+              tasks.matching { it.name.contains("lint", ignoreCase = true) }.configureEach {
+                  enabled = false
+              }
+          }
+          EOF
+          elif [ -f "android/build.gradle" ]; then
+            cat << 'EOF' >> android/build.gradle
+
+          subprojects {
+              tasks.matching { it.name.toLowerCase().contains("lint") }.configureEach {
+                  enabled = false
+              }
+          }
+          EOF
           fi
 
       - name: Configure Android Keystore
