@@ -1,5 +1,51 @@
-import 'dart:async';
+name: Build ChatChat APK
 
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+      - name: Generate or Load Keystore
+        run: |
+          if [ ! -f release.jks ]; then
+            keytool -genkey -v -keystore release.jks -keyalg RSA -keysize 2048 -validity 10000 -alias chatchat -storepass chatchat123 -keypass chatchat123 -dname "CN=ChatChat, OU=Family, O=ChatChat, L=Moscow, S=Moscow, C=RU"
+            git config user.name "github-actions"
+            git config user.email "actions@github.com"
+            git add release.jks
+            git commit -m "Add permanent signing key" || true
+            git push || true
+          fi
+      - name: Init Project & Configure Signing
+        run: |
+          flutter create --platforms=android --org com.chatchat.secure --project-name chatchat /tmp/fam_app
+          cp -r /tmp/fam_app/android .
+          cp release.jks android/app/release.jks
+          python3 -c 'p="android/app/src/main/AndroidManifest.xml"; t=open(p).read(); perms="<uses-permission android:name=\"android.permission.INTERNET\"/>\n<uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\"/>\n<uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\"/>\n<application"; open(p,"w").write(t.replace("<application",perms,1).replace("android:label=\"chatchat\"","android:label=\"ChatChat\""))'
+          python3 -c 'import os; f="android/app/build.gradle.kts" if os.path.exists("android/app/build.gradle.kts") else "android/app/build.gradle"; t=open(f).read(); t=t.replace("signingConfig = signingConfigs.getByName(\"debug\")", "signingConfig = signingConfigs.create(\"release\") { storeFile = file(\"release.jks\"); storePassword = \"chatchat123\"; keyAlias = \"chatchat\"; keyPassword = \"chatchat123\" }") if f.endswith(".kts") else t.replace("signingConfig signingConfigs.debug", "signingConfigs { release { storeFile file(\"release.jks\"); storePassword \"chatchat123\"; keyAlias \"chatchat\"; keyPassword \"chatchat123\" } }\n            signingConfig signingConfigs.release"); open(f,"w").write(t)'
+      - name: Build APK
+        run: |
+          flutter pub get
+          flutter build apk --release --no-shrink
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChatChat-Release-APK
+          path: build/app/outputs/flutter-apk/app-release.apk
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -35,6 +81,17 @@ const List<AppThemePreset> themePresets = [
   AppThemePreset(name: 'Ночной графит', bgTop: Color(0xFF1E2229), bgBottom: Color(0xFF0B0D10), accent: Color(0xFF38BDF8), myBubble: Color(0xFF2C3545)),
 ];
 
+class ServerPreset {
+  final String label, host;
+  final int port;
+  const ServerPreset(this.label, this.host, this.port);
+}
+
+const List<ServerPreset> serverPresets = [
+  ServerPreset('РФ Clusterfly (Без VPN)', 'srv2.clusterfly.ru', 9991),
+  ServerPreset('HiveMQ Cloud', 'https://hivemq.com', 1883),
+  ServerPreset('EMQX Global', 'broker.emqx.io', 1883),
+];
 class Contact {
   final String id, publicKey;
   String name, lastMessage;
@@ -44,6 +101,7 @@ class Contact {
   Map<String, dynamic> toJson() => {'id': id, 'name': name, 'publicKey': publicKey, 'avatarPath': avatarPath, 'lastMessage': lastMessage, 'lastTime': lastTime};
   factory Contact.fromJson(Map<String, dynamic> j) => Contact(id: j['id'], name: j['name'], publicKey: j['publicKey'], avatarPath: j['avatarPath'], lastMessage: j['lastMessage'] ?? '', lastTime: j['lastTime'] ?? 0);
 }
+
 class ChatMessage {
   final String senderId, text;
   final int timestamp;
@@ -121,6 +179,8 @@ class MainShell extends StatefulWidget {
 class _MainShellState extends State<MainShell> {
   int _tabIndex = 0;
   String _myId = '', _myName = 'user', _myPrivKey = '', _myPubKey = '';
+  String _host = 'srv2.clusterfly.ru';
+  int _port = 9991;
   String? _myAvatarPath;
   List<Contact> _contacts = [];
   final Map<String, List<ChatMessage>> _messages = {};
@@ -138,6 +198,7 @@ class _MainShellState extends State<MainShell> {
   @override
   void dispose() {
     _msgUpdateStream.close();
+    _client?.disconnect();
     super.dispose();
   }
 
@@ -159,12 +220,15 @@ class _MainShellState extends State<MainShell> {
       await prefs.setString('myPubKey', identity['publicKey']!);
       await prefs.setString('myName', 'user');
     }
+    final savedName = prefs.getString('myName');
     setState(() {
       _myId = id!;
-      _myName = prefs.getString('myName') ?? 'user';
+      _myName = (savedName != null && savedName.trim().isNotEmpty) ? savedName.trim() : 'user';
       _myPrivKey = prefs.getString('myPrivKey') ?? '';
       _myPubKey = prefs.getString('myPubKey') ?? '';
       _myAvatarPath = prefs.getString('myAvatarPath');
+      _host = prefs.getString('serverHost') ?? 'srv2.clusterfly.ru';
+      _port = prefs.getInt('serverPort') ?? 9991;
     });
     final cStr = prefs.getString('contacts');
     if (cStr != null) _contacts = (jsonDecode(cStr) as List).map((e) => Contact.fromJson(e)).toList();
@@ -186,15 +250,20 @@ class _MainShellState extends State<MainShell> {
   }
   Future<void> _connectNetwork() async {
     if (_myId.isEmpty) return;
-    final client = MqttServerClient('broker.emqx.io', 'cc_${_myId}_${DateTime.now().millisecondsSinceEpoch}');
-    client.port = 1883;
+    _client?.disconnect();
+    if (mounted) setState(() => _isConnected = false);
+
+    final client = MqttServerClient(_host, 'cc_${_myId}_${DateTime.now().millisecondsSinceEpoch}');
+    client.port = _port;
     client.keepAlivePeriod = 15;
+    client.connectTimeoutPeriod = 4000;
     client.autoReconnect = true;
     client.onConnected = () {
       if (mounted) setState(() => _isConnected = true);
       client.subscribe('chatchat/v1/inbox/$_myId', MqttQos.atLeastOnce);
     };
     client.onDisconnected = () { if (mounted) setState(() => _isConnected = false); };
+
     try {
       await client.connect();
       _client = client;
@@ -214,6 +283,13 @@ class _MainShellState extends State<MainShell> {
             });
             _msgUpdateStream.add(contact.id);
             unawaited(_saveData(contact.id));
+          } else if (inner['type'] == 'nick' && inner['name'] != null) {
+            final newNick = inner['name'].toString().trim();
+            if (newNick.isNotEmpty) {
+              setState(() => contact.name = newNick);
+              _msgUpdateStream.add(contact.id);
+              unawaited(_saveData());
+            }
           } else if (inner['type'] == 'avatar' && inner['b64'] != null) {
             final dir = await getApplicationDocumentsDirectory();
             if (contact.avatarPath != null && File(contact.avatarPath!).existsSync()) {
@@ -295,11 +371,12 @@ class _MainShellState extends State<MainShell> {
             final raw = ctrl.text.trim();
             final b64 = Uri.parse(raw).queryParameters['data'] ?? raw;
             final d = jsonDecode(utf8.decode(base64Url.decode(b64)));
-            final nc = Contact(id: d['id'], name: d['name'], publicKey: d['pub']);
+            final nc = Contact(id: d['id'], name: d['name'] ?? 'user', publicKey: d['pub']);
             if (!_contacts.any((c) => c.id == nc.id) && nc.id != _myId) {
               setState(() => _contacts.add(nc));
               unawaited(_getSecret(nc));
               await _saveData();
+              unawaited(_sendPayload(nc, {'type': 'nick', 'name': _myName}));
               if (_myAvatarPath != null && File(_myAvatarPath!).existsSync()) {
                 unawaited(_sendPayload(nc, {'type': 'avatar', 'b64': base64Encode(await File(_myAvatarPath!).readAsBytes())}));
               }
@@ -334,7 +411,13 @@ class _MainShellState extends State<MainShell> {
     Padding(padding: const EdgeInsets.fromLTRB(22, 18, 22, 12), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Icon(Icons.shield_moon_outlined, color: widget.preset.accent, size: 30),
       const SizedBox(height: 8),
-      Row(children: [const Text('ChatChat', style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold)), const SizedBox(width: 8), Icon(Icons.lock, size: 18, color: _isConnected ? const Color(0xFF22C55E) : Colors.amber)]),
+      Row(children: [
+        const Text('ChatChat', style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold)),
+        const SizedBox(width: 8),
+        Icon(Icons.lock, size: 18, color: _isConnected ? const Color(0xFF22C55E) : Colors.amber),
+        const SizedBox(width: 8),
+        Text(_isConnected ? _host : 'Подключение...', style: TextStyle(fontSize: 11, color: Colors.white.withOpacity(0.5))),
+      ]),
     ])),
     Expanded(child: _contacts.isEmpty ? Center(child: Text('Нажмите + чтобы добавить контакт', style: TextStyle(color: Colors.white.withOpacity(0.6)))) : ListView.builder(
       itemCount: _contacts.length,
@@ -366,7 +449,8 @@ class _MainShellState extends State<MainShell> {
     AcrylicBox(padding: const EdgeInsets.all(18), child: Column(children: [
       GestureDetector(onTap: _pickAvatar, child: Stack(alignment: Alignment.bottomRight, children: [_avatar(_myAvatarPath, _myName, r: 42), CircleAvatar(radius: 14, backgroundColor: widget.preset.accent, child: const Icon(Icons.camera_alt, size: 15, color: Colors.white))])),
       const SizedBox(height: 12),
-      Text(_myName, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+      Text(_myName, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: Colors.white)),
+      const SizedBox(height: 4),
       Text('ID: $_myId', style: TextStyle(color: Colors.white.withOpacity(0.6), fontSize: 13)),
       const SizedBox(height: 16),
       Row(children: [
@@ -384,7 +468,16 @@ class _MainShellState extends State<MainShell> {
           style: ElevatedButton.styleFrom(backgroundColor: Colors.white.withOpacity(0.12), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))),
           onPressed: () {
             final ctrl = TextEditingController(text: _myName);
-            showDialog(context: context, builder: (ctx) => AlertDialog(backgroundColor: widget.preset.bgTop, title: const Text('Ник'), content: TextField(controller: ctrl), actions: [ElevatedButton(onPressed: () async { final p = await SharedPreferences.getInstance(); await p.setString('myName', ctrl.text.trim()); setState(() => _myName = ctrl.text.trim()); if (mounted) Navigator.pop(ctx); }, child: const Text('ОК'))]));
+            showDialog(context: context, builder: (ctx) => AlertDialog(backgroundColor: widget.preset.bgTop, title: const Text('Сменить ник'), content: TextField(controller: ctrl), actions: [ElevatedButton(onPressed: () async {
+              final val = ctrl.text.trim();
+              if (val.isNotEmpty) {
+                final p = await SharedPreferences.getInstance();
+                await p.setString('myName', val);
+                setState(() => _myName = val);
+                for (var c in _contacts) { unawaited(_sendPayload(c, {'type': 'nick', 'name': val})); }
+              }
+              if (mounted) Navigator.pop(ctx);
+            }, child: const Text('ОК'))]));
           },
           child: const Icon(Icons.edit, color: Colors.white),
         ),
@@ -392,21 +485,70 @@ class _MainShellState extends State<MainShell> {
     ])),
   ]));
 
-  Widget _settingsTab() => Padding(padding: const EdgeInsets.all(20), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-    const Text('Цвета мессенджера', style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
-    const SizedBox(height: 16),
-    ...List.generate(themePresets.length, (i) => Padding(padding: const EdgeInsets.only(bottom: 12), child: GestureDetector(
+  Widget _settingsTab() => SingleChildScrollView(padding: const EdgeInsets.all(20), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+    const Text('Сервер и порт', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+    const SizedBox(height: 12),
+    ...serverPresets.map((s) {
+      final active = _host == s.host && _port == s.port;
+      return Padding(padding: const EdgeInsets.only(bottom: 8), child: GestureDetector(
+        onTap: () async {
+          final p = await SharedPreferences.getInstance();
+          await p.setString('serverHost', s.host);
+          await p.setInt('serverPort', s.port);
+          setState(() { _host = s.host; _port = s.port; });
+          unawaited(_connectNetwork());
+        },
+        child: AcrylicBox(padding: const EdgeInsets.all(14), opacity: active ? 0.22 : 0.1, child: Row(children: [
+          Icon(Icons.dns, color: active ? const Color(0xFF22C55E) : Colors.white54, size: 20),
+          const SizedBox(width: 12),
+          Expanded(child: Text('${s.label}\n${s.host}:${s.port}', style: const TextStyle(fontSize: 13))),
+          if (active) const Icon(Icons.check_circle, color: Color(0xFF22C55E), size: 20),
+        ])),
+      ));
+    }),
+    ElevatedButton.icon(
+      style: ElevatedButton.styleFrom(backgroundColor: widget.preset.accent, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))),
+      onPressed: () {
+        final hCtrl = TextEditingController(text: _host);
+        final pCtrl = TextEditingController(text: '$_port');
+        showDialog(context: context, builder: (ctx) => AlertDialog(
+          backgroundColor: widget.preset.bgTop,
+          title: const Text('Свой сервер и порт'),
+          content: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(controller: hCtrl, decoration: const InputDecoration(labelText: 'Адрес (Host)')),
+            TextField(controller: pCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Порт (Port)')),
+          ]),
+          actions: [ElevatedButton(onPressed: () async {
+            final h = hCtrl.text.trim();
+            final pt = int.tryParse(pCtrl.text.trim()) ?? 1883;
+            if (h.isNotEmpty) {
+              final p = await SharedPreferences.getInstance();
+              await p.setString('serverHost', h);
+              await p.setInt('serverPort', pt);
+              setState(() { _host = h; _port = pt; });
+              unawaited(_connectNetwork());
+            }
+            if (mounted) Navigator.pop(ctx);
+          }, child: const Text('Подключить'))],
+        ));
+      },
+      icon: const Icon(Icons.tune, color: Colors.white),
+      label: const Text('Указать вручную', style: TextStyle(color: Colors.white)),
+    ),
+    const SizedBox(height: 24),
+    const Text('Цвета мессенджера', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+    const SizedBox(height: 12),
+    ...List.generate(themePresets.length, (i) => Padding(padding: const EdgeInsets.only(bottom: 10), child: GestureDetector(
       onTap: () => widget.onThemeChanged(i),
-      child: AcrylicBox(padding: const EdgeInsets.all(16), opacity: i == widget.themeIndex ? 0.22 : 0.1, child: Row(children: [
+      child: AcrylicBox(padding: const EdgeInsets.all(14), opacity: i == widget.themeIndex ? 0.22 : 0.1, child: Row(children: [
         CircleAvatar(backgroundColor: themePresets[i].accent, radius: 14),
         const SizedBox(width: 14),
-        Expanded(child: Text(themePresets[i].name, style: const TextStyle(fontSize: 16))),
+        Expanded(child: Text(themePresets[i].name, style: const TextStyle(fontSize: 15))),
         if (i == widget.themeIndex) const Icon(Icons.check_circle, color: Color(0xFF22C55E)),
       ])),
     ))),
   ]));
 }
-
 class AvatarCropScreen extends StatefulWidget {
   final Uint8List imageBytes;
   final Color accentColor;
@@ -437,17 +579,13 @@ class _AvatarCropScreenState extends State<AvatarCropScreen> {
     final w = _decoded!.width.toDouble();
     final h = _decoded!.height.toDouble();
     final baseScale = math.max(viewSize / w, viewSize / h);
-    final dispW = w * baseScale;
-    final dispH = h * baseScale;
-    final offX = (viewSize - dispW) / 2;
-    final offY = (viewSize - dispH) / 2;
-    final totalScale = baseScale * scale;
+    final offX = (viewSize - w * baseScale) / 2;
+    final offY = (viewSize - h * baseScale) / 2;
     int cropX = ((-tx / scale - offX) / baseScale).round().clamp(0, _decoded!.width - 1);
     int cropY = ((-ty / scale - offY) / baseScale).round().clamp(0, _decoded!.height - 1);
-    int cropSize = (viewSize / totalScale).round().clamp(1, math.min(_decoded!.width - cropX, _decoded!.height - cropY));
+    int cropSize = (viewSize / (baseScale * scale)).round().clamp(1, math.min(_decoded!.width - cropX, _decoded!.height - cropY));
     final cropped = img.copyCrop(_decoded!, x: cropX, y: cropY, width: cropSize, height: cropSize);
-    final resized = img.copyResize(cropped, width: 160, height: 160);
-    final jpg = Uint8List.fromList(img.encodeJpg(resized, quality: 78));
+    final jpg = Uint8List.fromList(img.encodeJpg(img.copyResize(cropped, width: 160, height: 160), quality: 78));
     if (mounted) Navigator.pop(context, jpg);
   }
 
@@ -455,39 +593,20 @@ class _AvatarCropScreenState extends State<AvatarCropScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.black,
-        title: const Text('Область фото'),
-        actions: [
-          IconButton(icon: Icon(Icons.check, color: widget.accentColor, size: 28), onPressed: _cropAndReturn),
-        ],
-      ),
-      body: Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            const Text('Двигайте и приближайте фото', style: TextStyle(color: Colors.white70)),
-            const SizedBox(height: 24),
-            ClipOval(
-              child: Container(
-                width: 280,
-                height: 280,
-                decoration: BoxDecoration(border: Border.all(color: widget.accentColor, width: 2), shape: BoxShape.circle),
-                child: InteractiveViewer(
-                  transformationController: _transformCtrl,
-                  minScale: 1.0,
-                  maxScale: 5.0,
-                  boundaryMargin: const EdgeInsets.all(200),
-                  child: Image.memory(widget.imageBytes, width: 280, height: 280, fit: BoxFit.cover),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
+      appBar: AppBar(backgroundColor: Colors.black, title: const Text('Область фото'), actions: [IconButton(icon: Icon(Icons.check, color: widget.accentColor, size: 28), onPressed: _cropAndReturn)]),
+      body: Center(child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+        const Text('Двигайте и приближайте фото', style: TextStyle(color: Colors.white70)),
+        const SizedBox(height: 24),
+        ClipOval(child: Container(
+          width: 280, height: 280,
+          decoration: BoxDecoration(border: Border.all(color: widget.accentColor, width: 2), shape: BoxShape.circle),
+          child: InteractiveViewer(transformationController: _transformCtrl, minScale: 1.0, maxScale: 5.0, boundaryMargin: const EdgeInsets.all(200), child: Image.memory(widget.imageBytes, width: 280, height: 280, fit: BoxFit.cover)),
+        )),
+      ])),
     );
   }
 }
+
 class ChatScreen extends StatefulWidget {
   final Contact contact;
   final List<ChatMessage> messages;
@@ -507,9 +626,7 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void initState() {
     super.initState();
-    _sub = widget.updateStream.listen((id) {
-      if (id == widget.contact.id && mounted) setState(() {});
-    });
+    _sub = widget.updateStream.listen((id) { if (id == widget.contact.id && mounted) setState(() {}); });
   }
 
   @override
