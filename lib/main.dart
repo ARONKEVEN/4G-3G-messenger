@@ -139,6 +139,9 @@ class _ChatChatAppState extends State<ChatChatApp> {
           setState(() => _themeIndex = i);
         }),
       ),
+    );
+  }
+}
 
 class MainShell extends StatefulWidget {
   final AppThemePreset preset;
