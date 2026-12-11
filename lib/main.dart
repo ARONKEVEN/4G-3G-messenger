@@ -18,7 +18,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'crypto_service.dart';
 import 'pin_lock.dart';
 
-const String appVersion = '2.1.1';
+const String appVersion = '2.2.1';
 const String githubRepo = 'ARONKEVEN/4G-3G-messenger';
 
 final FlutterLocalNotificationsPlugin flutterLocalNotificationsPlugin = FlutterLocalNotificationsPlugin();
