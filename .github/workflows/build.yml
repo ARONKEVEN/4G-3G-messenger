@@ -2,6 +2,8 @@ name: Build and Release ChatChat APK
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
   workflow_dispatch:
@@ -29,20 +31,38 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Decode Android Keystore
+      - name: Ensure Android project files exist
+        run: |
+          if [ ! -d "android" ]; then
+            flutter create --platforms=android .
+          fi
+          mkdir -p android/app
+
+      - name: Configure Android Keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          echo "$KEYSTORE_BASE64" | base64 --decode > android/app/release-keystore.jks
-          cat <<EOF > android/key.properties
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > android/app/release-keystore.jks
+            cat <<EOF > android/key.properties
           storePassword=$KEYSTORE_PASSWORD
           keyPassword=$KEY_PASSWORD
           keyAlias=$KEY_ALIAS
           storeFile=release-keystore.jks
           EOF
+          else
+            echo "Secrets not set, generating fallback keystore..."
+            keytool -genkey -v -keystore android/app/release-keystore.jks -alias chatchat -keyalg RSA -keysize 2048 -validity 10000 -storepass chatchat123 -keypass chatchat123 -dname "CN=ChatChat, OU=Dev, O=ChatChat, L=Local, S=Local, C=RU"
+            cat <<EOF > android/key.properties
+          storePassword=chatchat123
+          keyPassword=chatchat123
+          keyAlias=chatchat
+          storeFile=release-keystore.jks
+          EOF
+          fi
 
       - name: Install dependencies
         run: flutter pub get
@@ -55,6 +75,12 @@ jobs:
         run: |
           rm -f android/app/release-keystore.jks
           rm -f android/key.properties
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release
+          path: build/app/outputs/flutter-apk/app-release.apk
 
       - name: Upload APK to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
